@@ -245,6 +245,22 @@ jobs:
             grep -n -E 'write_op|sel_handle_status_ops' "$F" || true
           } 2>&1 | tee -a "$SETUP_LOG"
 
+          # BakaSU (main) juga butuh security_dump_masked_av dari services.c
+          F2=security/selinux/ss/services.c
+          {
+            echo "=== SEBELUM patch: $F2 ==="
+            grep -n 'security_dump_masked_av' "$F2" || true
+          } 2>&1 | tee -a "$SETUP_LOG"
+          sed -i 's/^static[[:space:]]\+\(void[[:space:]]\+security_dump_masked_av\)/\1/' "$F2"
+          {
+            echo "=== SESUDAH patch: $F2 ==="
+            grep -n 'security_dump_masked_av' "$F2" || true
+            echo "=== static_export_check.mk ==="
+            cat KernelSU/kernel/tools/static_export_check.mk 2>/dev/null || true
+          } 2>&1 | tee -a "$SETUP_LOG"
+          grep -q -E '^void[[:space:]]+security_dump_masked_av' "$F2" || {
+            echo "::error::security_dump_masked_av belum non-static di $F2 (lihat setup.log)"; exit 1; }
+
           grep -q -E '^const struct file_operations sel_handle_status_ops' "$F" || {
             echo "::error::sel_handle_status_ops belum non-static di $F"; exit 1; }
           grep -q -E '^ssize_t[[:space:]]*\(\*[[:space:]]*(const[[:space:]]+)?write_op\[\]' "$F" || {
