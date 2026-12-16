@@ -487,7 +487,7 @@ jobs:
             OBJSIZE=llvm-size
             LLVM=1
             LLVM_IAS=1
-            KBUILD_BUILD_USER=rexsfx
+            KBUILD_BUILD_USER=axeldfx
             KBUILD_BUILD_HOST=localhost
             CLANG_TRIPLE=aarch64-linux-gnu-
             CROSS_COMPILE=aarch64-linux-gnu-
@@ -576,7 +576,7 @@ jobs:
           p = pathlib.Path("anykernel.sh")
           t = p.read_text()
           props = {
-              "kernel.string": "Yuki Kernel 4.19 | BakaSU ${{ env.BAKASU_VERSION }} | NoMount ${{ env.NOMOUNT_VERSION }}",
+              "kernel.string": "Yukino kernel 4.19 | BakaSU ${{ env.BAKASU_VERSION }} | NoMount ${{ env.NOMOUNT_VERSION }}",
               "do.devicecheck": "1",
               "do.modules": "0",
               "do.systemless": "0",
