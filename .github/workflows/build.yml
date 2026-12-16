@@ -576,7 +576,7 @@ jobs:
           p = pathlib.Path("anykernel.sh")
           t = p.read_text()
           props = {
-              "kernel.string": "Yukino kernel 4.19 | BakaSU ${{ env.BAKASU_VERSION }} | NoMount ${{ env.NOMOUNT_VERSION }}",
+              "kernel.string": "Yukino yukinoshita 4.19 | BakaSU ${{ env.BAKASU_VERSION }} | NoMount ${{ env.NOMOUNT_VERSION }}",
               "do.devicecheck": "1",
               "do.modules": "0",
               "do.systemless": "0",
