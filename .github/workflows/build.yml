@@ -222,6 +222,100 @@ jobs:
 
           echo "BakaSU: $BAKASU_VERSION | NoMount: $NOMOUNT_VERSION"
 
+      - name: Patch KernelSU manual hooks
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          MK=KernelSU/kernel/tools/manual_hook_check.mk
+          test -f "$MK" || { echo "::warning::$MK tidak ditemukan, pakai daftar hook inti"; }
+          [ -f "$MK" ] && { echo "=== isi $MK ==="; cat "$MK"; echo "=== akhir ==="; }
+
+          cat > /tmp/ksu_hooks.py <<'PYEOF'
+          import re, sys, pathlib
+
+          mkp = pathlib.Path("KernelSU/kernel/tools/manual_hook_check.mk")
+          mk = mkp.read_text() if mkp.exists() else ""
+          CORE = {"ksu_handle_execveat", "ksu_handle_faccessat", "ksu_handle_stat", "ksu_handle_sys_reboot"}
+
+          def wanted(sym):
+              return (sym in mk) if mk else (sym in CORE)
+
+          def wrap(body):
+              return "#ifdef CONFIG_KSU_MANUAL_HOOK\n" + body + "\n#endif\n"
+
+          def add_decl(text, decl):
+              lines = text.split("\n")
+              last = max(i for i, l in enumerate(lines[:200]) if l.startswith("#include"))
+              lines.insert(last + 1, wrap(decl).rstrip("\n"))
+              return "\n".join(lines)
+
+          def insert_before(text, pattern, hook, all_matches=False, start=0):
+              rx = re.compile(pattern, re.M)
+              ms = list(rx.finditer(text, start))
+              if not ms:
+                  return None
+              targets = ms if all_matches else ms[:1]
+              for m in reversed(targets):
+                  text = text[:m.start()] + wrap(hook) + text[m.start():]
+              return text
+
+          def patch(path, sym, decl, pattern, hook, all_matches=False, after=None):
+              if not wanted(sym):
+                  print(f"[skip] {sym}: tidak diminta oleh manual_hook_check.mk")
+                  return True
+              p = pathlib.Path(path)
+              text = p.read_text()
+              if sym in text:
+                  print(f"[ok]   {sym}: sudah ada di {path}")
+                  return True
+              start = 0
+              if after:
+                  i = text.find(after)
+                  if i < 0:
+                      print(f"[FAIL] {sym}: anchor '{after}' tidak ditemukan di {path}")
+                      return False
+                  start = i
+              new = insert_before(text, pattern, hook, all_matches, start)
+              if new is None:
+                  print(f"[FAIL] {sym}: pola sisip tidak ditemukan di {path}")
+                  return False
+              new = add_decl(new, decl)
+              p.write_text(new)
+              print(f"[done] {sym}: dipatch di {path}")
+              return True
+
+          ok = True
+          ok &= patch("fs/exec.c", "ksu_handle_execveat",
+              "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t       void *argv, void *envp, int *flags);",
+              r"^\treturn do_execveat_common\(AT_FDCWD, filename, argv, envp, 0\);",
+              "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);",
+              all_matches=True)
+          ok &= patch("fs/open.c", "ksu_handle_faccessat",
+              "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n\t\t\t\tint *mode, int *flags);",
+              r"^\tif \(mode & ~S_IRWXO\)",
+              "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);")
+          ok &= patch("fs/stat.c", "ksu_handle_stat",
+              "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n\t\t\t   int *flags);",
+              r"^\tif \(\(flags & ~\(AT_SYMLINK_NOFOLLOW",
+              "\tksu_handle_stat(&dfd, &filename, &flags);",
+              after="int vfs_statx(")
+          ok &= patch("kernel/reboot.c", "ksu_handle_sys_reboot",
+              "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n\t\t\t\t void __user **arg);",
+              r"^\t/\* We only trust the superuser with rebooting the system\. \*/",
+              "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);")
+          ok &= patch("fs/stat.c", "ksu_handle_newfstat_ret",
+              "extern void ksu_handle_newfstat_ret(unsigned int *fd,\n\t\t\t\t    struct stat __user **statbuf_ptr);",
+              r"^\treturn error;",
+              "\tksu_handle_newfstat_ret(&fd, &statbuf);",
+              after="SYSCALL_DEFINE2(newfstat,")
+          sys.exit(0 if ok else 1)
+
+          PYEOF
+
+          python3 /tmp/ksu_hooks.py || {
+            echo "::error::Ada hook yang gagal dipatch otomatis, lihat log di atas (struktur source berbeda)"; exit 1; }
+          git diff --stat -- fs kernel || true
+
       - name: Fix f2fs trace header (CP_XATTR_DIR)
         run: |
           set -euo pipefail
