@@ -213,6 +213,8 @@ jobs:
           {
             echo "CONFIG_NOMOUNT=y"
             echo "CONFIG_AUDIT=y"
+            echo "CONFIG_KSU=y"
+            echo "CONFIG_KSU_MANUAL_HOOK=y"
             echo "CONFIG_DEBUG_KERNEL=y"
             echo "CONFIG_KALLSYMS=y"
             echo "CONFIG_KALLSYMS_ALL=y"
