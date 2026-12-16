@@ -461,6 +461,73 @@ jobs:
           fi
 
       # ------------------------------------------------------------------
+      # 9.5. PACKAGING FLASHABLE ZIP (AnyKernel3)
+      #      Image / Image.gz-dtb mentah TIDAK bisa di-flash langsung lewat recovery.
+      #      Step ini membungkusnya jadi zip AnyKernel3 (non A/B, whyred/tulip/lavender).
+      # ------------------------------------------------------------------
+      - name: Package flashable zip (AnyKernel3)
+        id: pack
+        run: |
+          set -euo pipefail
+          BOOT="$OUT_DIR/arch/arm64/boot"
+          AK="${{ github.workspace }}/AnyKernel3"
+          ZIP_NAME="${{ steps.meta.outputs.artifact_name }}.zip"
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "$AK"
+          cd "$AK"
+
+          if [ -f "$BOOT/Image.gz-dtb" ]; then
+            cp "$BOOT/Image.gz-dtb" "$AK/"
+          else
+            echo "::error::Image.gz-dtb tidak ditemukan di $BOOT"; exit 1
+          fi
+
+          python3 - <<'PYEOF'
+          import re, pathlib
+          p = pathlib.Path("anykernel.sh")
+          t = p.read_text()
+          props = {
+              "kernel.string": "Yuki Kernel 4.19 | BakaSU ${{ env.BAKASU_VERSION }} | NoMount ${{ env.NOMOUNT_VERSION }}",
+              "do.devicecheck": "1",
+              "do.modules": "0",
+              "do.systemless": "0",
+              "do.cleanup": "1",
+              "do.cleanuponabort": "0",
+              "device.name1": "whyred",
+              "device.name2": "tulip",
+              "device.name3": "lavender",
+              "device.name4": "",
+              "device.name5": "",
+          }
+          for k, v in props.items():
+              t, n = re.subn(r"^" + re.escape(k) + r"=.*$", k + "=" + v, t, flags=re.M)
+              if n == 0:
+                  print("[WARN] properti tidak ada di template:", k)
+          # partisi boot non-A/B (SDM636/660 Xiaomi)
+          t, n1 = re.subn(r"^(BLOCK|block)=.*$", r"\1=/dev/block/bootdevice/by-name/boot;", t, flags=re.M)
+          t, n2 = re.subn(r"^(IS_SLOT_DEVICE|is_slot_device)=.*$", r"\1=0;", t, flags=re.M)
+          print("block diganti:", n1, "| is_slot_device diganti:", n2)
+          if n1 == 0 or n2 == 0:
+              raise SystemExit("Template anykernel.sh berbeda dari dugaan, cek manual")
+          p.write_text(t)
+          PYEOF
+
+          echo "=== anykernel.sh (ringkas) ==="
+          grep -n -E "^(kernel.string|do\.|device\.name|BLOCK|block|IS_SLOT_DEVICE|is_slot_device)" anykernel.sh
+
+          zip -r9 "${{ github.workspace }}/$ZIP_NAME" ./* -x ".git*" "README.md" "*placeholder" "LICENSE"
+          unzip -l "${{ github.workspace }}/$ZIP_NAME" | grep -E "Image|anykernel.sh|tools/"
+          echo "zip_path=${{ github.workspace }}/$ZIP_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload flashable zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}-flashable
+          path: ${{ steps.pack.outputs.zip_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      # ------------------------------------------------------------------
       # 10. UPLOAD ARTIFACT
       #     "ringkas"  -> semua file hasil build atau semua yang ada di out/arch/arm64/boot/ (Image, Image.gz,
       #                   Image.gz-dtb, dan folder dts/.../*.dtb di dalamnya)
