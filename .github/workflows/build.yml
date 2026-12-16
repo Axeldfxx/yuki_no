@@ -215,12 +215,23 @@ jobs:
             echo "CONFIG_AUDIT=y"
             echo "CONFIG_KSU=y"
             echo "CONFIG_KSU_MANUAL_HOOK=y"
-            echo "CONFIG_DEBUG_KERNEL=y"
-            echo "CONFIG_KALLSYMS=y"
-            echo "CONFIG_KALLSYMS_ALL=y"
           } >> "$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
 
           echo "BakaSU: $BAKASU_VERSION | NoMount: $NOMOUNT_VERSION"
+
+      - name: Export SELinux static symbols for KernelSU
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          F=security/selinux/selinuxfs.c
+          # Pengganti CONFIG_KALLSYMS_ALL (yang menarik DEBUG_KERNEL -> FTRACE dan
+          # merusak link driver vidc). Cukup hilangkan "static" dari dua simbol ini.
+          sed -i 's/^static const struct file_operations sel_handle_status_ops = {/const struct file_operations sel_handle_status_ops = {/' "$F"
+          sed -i 's/^static ssize_t (\*write_op\[\])/ssize_t (*write_op[])/' "$F"
+          grep -n -E '^(static )?const struct file_operations sel_handle_status_ops|^(static )?ssize_t \(\*write_op\[\]\)' "$F"
+          if grep -q -E '^static (const struct file_operations sel_handle_status_ops|ssize_t \(\*write_op)' "$F"; then
+            echo "::error::Simbol SELinux masih static di $F"; exit 1
+          fi
 
       - name: Patch KernelSU manual hooks
         run: |
@@ -400,15 +411,6 @@ jobs:
           if [ -n "$LOCAL_VERSION" ]; then
             ./scripts/config --file "$OUT_DIR/.config" --set-str LOCALVERSION "$LOCAL_VERSION"
           fi
-
-          # KernelSU (non-GKI) butuh KALLSYMS_ALL (depends on DEBUG_KERNEL di 4.19).
-          # Paksa aktif lalu resolve dependensi, dan gagalkan lebih awal jika tetap off.
-          ./scripts/config --file "$OUT_DIR/.config" \
-            -e DEBUG_KERNEL -e KALLSYMS -e KALLSYMS_ALL
-          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" olddefconfig 2>&1 | tee -a "$LOG_FILE"
-          grep -E "^CONFIG_(DEBUG_KERNEL|KALLSYMS|KALLSYMS_ALL)=" "$OUT_DIR/.config"
-          grep -q "^CONFIG_KALLSYMS_ALL=y" "$OUT_DIR/.config" || {
-            echo "::error::CONFIG_KALLSYMS_ALL tidak aktif di .config"; exit 1; }
 
           make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
           BUILD_EXIT=${PIPESTATUS[0]}
