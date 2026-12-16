@@ -220,6 +220,24 @@ jobs:
 
           echo "BakaSU: $BAKASU_VERSION | NoMount: $NOMOUNT_VERSION"
 
+      - name: Fix f2fs trace header (CP_XATTR_DIR)
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          TRACE_H=include/trace/events/f2fs.h
+          F2FS_H=fs/f2fs/f2fs.h
+          # Workaround: trace header memakai CP_XATTR_DIR tapi enum di f2fs.h belum punya.
+          # Idealnya perbaiki di source repo (samakan f2fs.h dengan f2fs.h/trace).
+          if grep -q 'CP_XATTR_DIR' "$TRACE_H" && ! grep -q 'CP_XATTR_DIR' "$F2FS_H"; then
+            echo "CP_XATTR_DIR belum ada di $F2FS_H, menambahkan ke enum cp_reason_type..."
+            sed -i 's/^\([[:space:]]*\)CP_RECOVER_DIR,/\1CP_RECOVER_DIR,\n\1CP_XATTR_DIR,/' "$F2FS_H"
+            grep -q 'CP_XATTR_DIR' "$F2FS_H" || {
+              echo "::error::Gagal menambahkan CP_XATTR_DIR, cek enum cp_reason_type di $F2FS_H"; exit 1; }
+            grep -n -B3 -A3 'CP_XATTR_DIR' "$F2FS_H"
+          else
+            echo "Tidak perlu patch f2fs."
+          fi
+
       - name: Build kernel
         id: build
         env:
