@@ -37,6 +37,14 @@ on:
         description: 'Ref BakaSU (branch/tag). main = pasca-rename, cocok dgn manager BakaSU terbaru'
         required: false
         default: 'main'
+      bakasu_commit:
+        description: 'Commit BakaSU yang di-checkout setelah setup (sinkron dgn manager). Isi "none" untuk pakai ref saja'
+        required: false
+        default: '963810b7'
+      manager_version_code:
+        description: 'Version code manager BakaSU di HP (untuk cek sinkron)'
+        required: false
+        default: '35309'
 
 env:
   KERNEL_DIR: ${{ github.workspace }}/kernel
@@ -46,6 +54,8 @@ env:
   AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
   CUSTOM_CFLAGS: "-march=armv8-a -mno-outline"
   BAKASU_VERSION: ${{ github.event.inputs.bakasu_ref || 'main' }}
+  BAKASU_COMMIT: ${{ github.event.inputs.bakasu_commit || '963810b7' }}
+  MANAGER_VERSION_CODE: ${{ github.event.inputs.manager_version_code || '35309' }}
   NOMOUNT_VERSION: v2.3.1
   # Hapus tanda # di baris bawah ini jika ingin set tanggal build manual/custom.
   # Jika tetap dikomentari (default), kernel pakai timestamp build asli dari runner.
@@ -207,6 +217,18 @@ jobs:
             -o /tmp/bakasu-setup.sh
           bash /tmp/bakasu-setup.sh "$BAKASU_VERSION"
 
+          # Sinkronkan driver ke commit yang sama dengan manager (version code identik)
+          KSU_DIR="$KERNEL_DIR/KernelSU"
+          if [ "$BAKASU_COMMIT" != "none" ]; then
+            if [ -e "$KSU_DIR/.git" ]; then
+              git -C "$KSU_DIR" fetch --quiet --unshallow origin 2>/dev/null || git -C "$KSU_DIR" fetch --quiet origin
+              git -C "$KSU_DIR" checkout --quiet "$BAKASU_COMMIT"
+            else
+              echo "::error::$KSU_DIR bukan repo git, tidak bisa checkout $BAKASU_COMMIT"; exit 1
+            fi
+          fi
+          echo "BakaSU commit aktif: $(git -C "$KSU_DIR" rev-parse --short=8 HEAD)"
+
           # NoMount - versi dipin ke tag
           curl -LSs --fail --retry 5 --retry-delay 5 \
             "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" \
@@ -260,6 +282,39 @@ jobs:
           } 2>&1 | tee -a "$SETUP_LOG"
           grep -q -E '^void[[:space:]]+security_dump_masked_av' "$F2" || {
             echo "::error::security_dump_masked_av belum non-static di $F2 (lihat setup.log)"; exit 1; }
+
+          # Generik: baca daftar simbol dari static_export_check.mk dan hilangkan "static"
+          # pada semua entri level-atas, supaya tidak perlu menambal satu-satu tiap versi BakaSU.
+          python3 - <<'PYEOF2' 2>&1 | tee -a "$SETUP_LOG"
+          import re, pathlib
+          mk = pathlib.Path("KernelSU/kernel/tools/static_export_check.mk")
+          if not mk.exists():
+              raise SystemExit("static_export_check.mk tidak ditemukan")
+          done = 0
+          for line in mk.read_text().splitlines():
+              # hanya baris level-atas (tanpa indentasi): blok ifneq/ifeq di-indent dan tidak berlaku di kernel ini
+              if not line.startswith("$(eval $(call check_symbol_export,"):
+                  continue
+              body = line[len("$(eval $(call check_symbol_export,"):].rstrip()
+              body = body[:-2] if body.endswith("))") else body
+              m = re.match(r"\s*(.+?),\s*\$\(srctree\)/(\S+?),\s*(.+)$", body)
+              if not m:
+                  print("[WARN] baris tidak terbaca:", line); continue
+              pat, rel, name = m.group(1).strip(), m.group(2), m.group(3).strip()
+              if not pat.startswith("static "):
+                  continue
+              p = pathlib.Path(rel)
+              t = p.read_text()
+              new, n = re.subn(r"^" + re.escape(pat), pat[len("static "):], t, flags=re.M)
+              if n:
+                  p.write_text(new)
+                  print(f"[done] {name}: {n}x 'static' dihapus di {rel}")
+                  done += 1
+              else:
+                  print(f"[ok]   {name}: tidak ada pola static di {rel} (sudah beres / bentuk lain)")
+          print("total simbol dipatch:", done)
+
+          PYEOF2
 
           grep -q -E '^const struct file_operations sel_handle_status_ops' "$F" || {
             echo "::error::sel_handle_status_ops belum non-static di $F"; exit 1; }
@@ -594,6 +649,21 @@ jobs:
       #     Tampilkan ringkasan build (waktu, defconfig, LTO) langsung di
       #     halaman run GitHub Actions
       # ------------------------------------------------------------------
+      - name: Verify BakaSU sync with manager
+        if: always()
+        run: |
+          CODE=$(grep -h "BakaSU version code" "${{ github.workspace }}/build.log" 2>/dev/null | grep -o '[0-9]\+' | head -1 || true)
+          echo "Driver version code: ${CODE:-tidak terbaca} | Manager: $MANAGER_VERSION_CODE"
+          if [ -z "$CODE" ]; then
+            echo "::warning::Version code driver tidak terbaca dari build.log"
+          elif [ "$CODE" -lt "$MANAGER_VERSION_CODE" ]; then
+            echo "::warning::Driver ($CODE) lebih lama dari manager ($MANAGER_VERSION_CODE): akan muncul 'Kernel update required'"
+          elif [ "$CODE" -gt "$MANAGER_VERSION_CODE" ]; then
+            echo "::warning::Driver ($CODE) lebih baru dari manager ($MANAGER_VERSION_CODE): update manager atau pin commit"
+          else
+            echo "Driver dan manager sinkron ($CODE)"
+          fi
+
       - name: Build summary
         if: always()
         run: |
