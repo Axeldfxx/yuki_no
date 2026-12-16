@@ -312,6 +312,20 @@ jobs:
                   done += 1
               else:
                   print(f"[ok]   {name}: tidak ada pola static di {rel} (sudah beres / bentuk lain)")
+          # Simbol yang dipakai KernelSU (selinux_hide) di link walau tidak diminta mk pada kernel ber-selinux_state
+          EXTRA = [
+              ("static int inode_doinit_with_dentry", "security/selinux/hooks.c", "inode_doinit_with_dentry"),
+          ]
+          for pat, rel, name in EXTRA:
+              p = pathlib.Path(rel)
+              t = p.read_text()
+              new, n = re.subn(r"^" + re.escape(pat), pat[len("static "):], t, flags=re.M)
+              if n:
+                  p.write_text(new)
+                  print(f"[done] {name}: {n}x 'static' dihapus di {rel}")
+                  done += 1
+              else:
+                  print(f"[ok]   {name}: tidak ada pola static di {rel}")
           print("total simbol dipatch:", done)
 
           PYEOF2
