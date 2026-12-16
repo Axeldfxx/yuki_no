@@ -224,14 +224,27 @@ jobs:
           set -euo pipefail
           cd "$KERNEL_DIR"
           F=security/selinux/selinuxfs.c
+          SETUP_LOG="${{ github.workspace }}/setup.log"
+          {
+            echo "=== SEBELUM patch: $F ==="
+            grep -n -E 'write_op|sel_handle_status_ops' "$F" || true
+          } 2>&1 | tee -a "$SETUP_LOG"
+
           # Pengganti CONFIG_KALLSYMS_ALL (yang menarik DEBUG_KERNEL -> FTRACE dan
           # merusak link driver vidc). Cukup hilangkan "static" dari dua simbol ini.
-          sed -i 's/^static const struct file_operations sel_handle_status_ops = {/const struct file_operations sel_handle_status_ops = {/' "$F"
-          sed -i 's/^static ssize_t (\*write_op\[\])/ssize_t (*write_op[])/' "$F"
-          grep -n -E '^(static )?const struct file_operations sel_handle_status_ops|^(static )?ssize_t \(\*write_op\[\]\)' "$F"
-          if grep -q -E '^static (const struct file_operations sel_handle_status_ops|ssize_t \(\*write_op)' "$F"; then
-            echo "::error::Simbol SELinux masih static di $F"; exit 1
-          fi
+          # write_op di 4.19 bisa berbentuk "(*const write_op[])", jadi "const" ikut ditangani.
+          sed -i 's/^static[[:space:]]\+\(const struct file_operations sel_handle_status_ops\)/\1/' "$F"
+          sed -i 's/^static[[:space:]]\+\(ssize_t[[:space:]]*(\*[[:space:]]*\(const[[:space:]]\+\)\?write_op\[\]\)/\1/' "$F"
+
+          {
+            echo "=== SESUDAH patch: $F ==="
+            grep -n -E 'write_op|sel_handle_status_ops' "$F" || true
+          } 2>&1 | tee -a "$SETUP_LOG"
+
+          grep -q -E '^const struct file_operations sel_handle_status_ops' "$F" || {
+            echo "::error::sel_handle_status_ops belum non-static di $F"; exit 1; }
+          grep -q -E '^ssize_t[[:space:]]*\(\*[[:space:]]*(const[[:space:]]+)?write_op\[\]' "$F" || {
+            echo "::error::definisi write_op belum non-static di $F (lihat setup.log)"; exit 1; }
 
       - name: Patch KernelSU manual hooks
         run: |
@@ -483,7 +496,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.meta.outputs.artifact_name }}-log
-          path: ${{ github.workspace }}/build.log
+          path: |
+            ${{ github.workspace }}/build.log
+            ${{ github.workspace }}/setup.log
           if-no-files-found: warn
           retention-days: 14
 
