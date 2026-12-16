@@ -33,6 +33,10 @@ on:
         options:
           - ringkas
           - lengkap
+      bakasu_ref:
+        description: 'Ref BakaSU (branch/tag). main = pasca-rename, cocok dgn manager BakaSU terbaru'
+        required: false
+        default: 'main'
 
 env:
   KERNEL_DIR: ${{ github.workspace }}/kernel
@@ -41,7 +45,7 @@ env:
   AOSP_CLANG_TAG: r639965
   AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
   CUSTOM_CFLAGS: "-march=armv8-a -mno-outline"
-  BAKASU_VERSION: v4.2.0-rc3
+  BAKASU_VERSION: ${{ github.event.inputs.bakasu_ref || 'main' }}
   NOMOUNT_VERSION: v2.3.1
   # Hapus tanda # di baris bawah ini jika ingin set tanggal build manual/custom.
   # Jika tetap dikomentari (default), kernel pakai timestamp build asli dari runner.
@@ -577,6 +581,7 @@ jobs:
       - name: Build summary
         if: always()
         run: |
+          DRV=$(grep -h -E "(BakaSU|ReSukiSU) version (code|name)" "${{ github.workspace }}/build.log" 2>/dev/null | sed 's/^-- //' | tr '\n' ' ' || true)
           {
             echo "## Ringkasan Build Kernel"
             echo ""
@@ -585,6 +590,8 @@ jobs:
             echo "| Defconfig | \`${{ steps.build.outputs.defconfig }}\` |"
             echo "| Mode LTO | \`${{ steps.build.outputs.lto_mode }}\` |"
             echo "| Local version | \`${{ steps.build.outputs.local_version }}\` |"
+            echo "| Ref BakaSU | \`$BAKASU_VERSION\` |"
+            echo "| Driver KernelSU | \`${DRV:-tidak terbaca}\` |"
             echo "| Waktu kompilasi | **${{ steps.build.outputs.duration_min }} menit ${{ steps.build.outputs.duration_sec }} detik** |"
             echo "| Status | ${{ job.status }} |"
           } >> "$GITHUB_STEP_SUMMARY"
