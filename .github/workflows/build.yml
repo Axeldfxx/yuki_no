@@ -33,18 +33,27 @@ on:
         options:
           - ringkas
           - lengkap
-      bakasu_ref:
-        description: 'Ref BakaSU (branch/tag). main = pasca-rename, cocok dgn manager BakaSU terbaru'
+      ksu_ref:
+        description: 'Ref KernelSU AmbadeuZ (branch/tag), default main'
         required: false
         default: 'main'
-      bakasu_commit:
-        description: 'Commit BakaSU yang di-checkout setelah setup (sinkron dgn manager). Isi "none" untuk pakai ref saja'
+      ksu_commit:
+        description: 'Pin commit KernelSU setelah setup. Isi "none" untuk pakai ref saja'
         required: false
-        default: '963810b7'
-      manager_version_code:
-        description: 'Version code manager BakaSU di HP (untuk cek sinkron)'
+        default: 'none'
+      hook_method:
+        description: 'Metode hook KernelSU (tanpa manual hook)'
         required: false
-        default: '35309'
+        default: 'tamper_syscall_table'
+        type: choice
+        options:
+          - tamper_syscall_table
+          - branch_link
+      patch_selinux_exports:
+        description: 'Aktifkan patch export simbol SELinux (hanya jika link gagal: undefined symbol)'
+        required: false
+        default: false
+        type: boolean
 
 env:
   KERNEL_DIR: ${{ github.workspace }}/kernel
@@ -53,9 +62,14 @@ env:
   AOSP_CLANG_TAG: r639965
   AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
   CUSTOM_CFLAGS: "-march=armv8-a -mno-outline"
-  BAKASU_VERSION: ${{ github.event.inputs.bakasu_ref || 'main' }}
-  BAKASU_COMMIT: ${{ github.event.inputs.bakasu_commit || '963810b7' }}
-  MANAGER_VERSION_CODE: ${{ github.event.inputs.manager_version_code || '35309' }}
+  # KernelSU AmbadeuZ: metode syscall hook, mendukung banyak manager
+  # (KSU Official, KSU-Next, xxKSU, BakaSU, FinaSU, SukiSU) - pakai manager tanpa spoof version.
+  KSU_SETUP_URL: https://raw.githubusercontent.com/AmbadeuZ/KernelSU/refs/heads/main/kernel/setup.sh
+  # Cadangan jika setup.sh di repo utama tidak tersedia (URL yang tertulis di README AmbadeuZ)
+  KSU_SETUP_URL_FALLBACK: https://raw.githubusercontent.com/MasMasBertelur/KernelSU/refs/heads/main/kernel/setup.sh
+  KSU_REF: ${{ github.event.inputs.ksu_ref || 'main' }}
+  KSU_COMMIT: ${{ github.event.inputs.ksu_commit || 'none' }}
+  HOOK_METHOD: ${{ github.event.inputs.hook_method || 'tamper_syscall_table' }}
   NOMOUNT_VERSION: v2.3.1
   # Hapus tanda # di baris bawah ini jika ingin set tanggal build manual/custom.
   # Jika tetap dikomentari (default), kernel pakai timestamp build asli dari runner.
@@ -206,46 +220,78 @@ jobs:
       # ------------------------------------------------------------------
       # 8. BUILD KERNEL (dengan timer)
       # ------------------------------------------------------------------
-      - name: Setup BakaSU & NoMount
+      - name: Setup KernelSU (AmbadeuZ) & NoMount
+        id: setup
         run: |
           set -euo pipefail
           cd "$KERNEL_DIR"
 
-          # KernelSU (BakaSU) - versi dipin ke tag
-          curl -LSs --fail --retry 5 --retry-delay 5 \
-            "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" \
-            -o /tmp/bakasu-setup.sh
-          bash /tmp/bakasu-setup.sh "$BAKASU_VERSION"
+          # ---------------- KernelSU (AmbadeuZ) ----------------
+          # Syscall hook: TIDAK memakai manual hook / kprobe. Hook lama KernelSU
+          # (ksu_handle_*, CONFIG_KSU_MANUAL_HOOK) harus sudah tidak ada di source.
+          OK=0
+          for URL in "$KSU_SETUP_URL" "$KSU_SETUP_URL_FALLBACK"; do
+            if curl -LSs --fail --retry 3 --retry-delay 5 "$URL" -o /tmp/ksu-setup.sh; then
+              echo "setup.sh KernelSU dari: $URL"; OK=1; break
+            fi
+          done
+          [ "$OK" = 1 ] || { echo "::error::Gagal mengunduh setup.sh KernelSU"; exit 1; }
+          bash /tmp/ksu-setup.sh "$KSU_REF"
 
-          # Sinkronkan driver ke commit yang sama dengan manager (version code identik)
           KSU_DIR="$KERNEL_DIR/KernelSU"
-          if [ "$BAKASU_COMMIT" != "none" ]; then
+          if [ "$KSU_COMMIT" != "none" ]; then
             if [ -e "$KSU_DIR/.git" ]; then
               git -C "$KSU_DIR" fetch --quiet --unshallow origin 2>/dev/null || git -C "$KSU_DIR" fetch --quiet origin
-              git -C "$KSU_DIR" checkout --quiet "$BAKASU_COMMIT"
+              git -C "$KSU_DIR" checkout --quiet "$KSU_COMMIT"
             else
-              echo "::error::$KSU_DIR bukan repo git, tidak bisa checkout $BAKASU_COMMIT"; exit 1
+              echo "::error::$KSU_DIR bukan repo git, tidak bisa checkout $KSU_COMMIT"; exit 1
             fi
           fi
-          echo "BakaSU commit aktif: $(git -C "$KSU_DIR" rev-parse --short=8 HEAD)"
+          if [ -e "$KSU_DIR/.git" ]; then
+            KSU_HEAD="$(git -C "$KSU_DIR" rev-parse --short=8 HEAD)"
+          else
+            KSU_HEAD="unknown"
+          fi
+          echo "KernelSU commit aktif: $KSU_HEAD"
+          echo "ksu_commit=$KSU_HEAD" >> "$GITHUB_OUTPUT"
 
-          # NoMount - versi dipin ke tag
+          # Peringatan jika masih ada sisa hook KernelSU lama di luar folder KernelSU
+          if grep -rIn -E "ksu_handle_|CONFIG_KSU_MANUAL_HOOK" fs kernel security --include=*.c --include=*.h 2>/dev/null | head -n 5 | grep .; then
+            echo "::warning::Ditemukan sisa hook KernelSU lama di source (lihat log). Hapus agar tidak bentrok dengan syscall hook."
+          fi
+
+          # ---------------- NoMount ----------------
           curl -LSs --fail --retry 5 --retry-delay 5 \
             "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" \
             -o /tmp/nomount-setup.sh
           bash /tmp/nomount-setup.sh "$NOMOUNT_VERSION"
+          test -d fs/nomount || { echo "::error::fs/nomount tidak ada setelah setup NoMount"; exit 1; }
 
+          # ---------------- Defconfig ----------------
           DEFCONFIG="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
+          CFG="$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
+
+          # Bersihkan entri lama supaya tidak dobel/bentrok
+          sed -i -E '/^(# )?CONFIG_(NOMOUNT|KSU|KSU_MANUAL_HOOK|KSU_TAMPER_SYSCALL_TABLE|KSU_HACK_ARM64_BRANCH_LINK|KPROBES)( |=|$)/d' "$CFG"
+
           {
             echo "CONFIG_NOMOUNT=y"
             echo "CONFIG_AUDIT=y"
             echo "CONFIG_KSU=y"
-            echo "CONFIG_KSU_MANUAL_HOOK=y"
-          } >> "$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
+            echo "# CONFIG_KPROBES is not set"
+            if [ "$HOOK_METHOD" = "branch_link" ]; then
+              echo "# CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set"
+              echo "CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y"
+            else
+              echo "CONFIG_KSU_TAMPER_SYSCALL_TABLE=y"
+            fi
+          } >> "$CFG"
 
-          echo "BakaSU: $BAKASU_VERSION | NoMount: $NOMOUNT_VERSION"
+          echo "KernelSU: $KSU_REF ($KSU_HEAD) | hook: $HOOK_METHOD | NoMount: $NOMOUNT_VERSION"
+
 
       - name: Export SELinux static symbols for KernelSU
+        if: ${{ github.event.inputs.patch_selinux_exports == 'true' }}
         run: |
           set -euo pipefail
           cd "$KERNEL_DIR"
@@ -267,7 +313,7 @@ jobs:
             grep -n -E 'write_op|sel_handle_status_ops' "$F" || true
           } 2>&1 | tee -a "$SETUP_LOG"
 
-          # BakaSU (main) juga butuh security_dump_masked_av dari services.c
+          # KernelSU juga bisa butuh security_dump_masked_av dari services.c
           F2=security/selinux/ss/services.c
           {
             echo "=== SEBELUM patch: $F2 ==="
@@ -284,7 +330,7 @@ jobs:
             echo "::error::security_dump_masked_av belum non-static di $F2 (lihat setup.log)"; exit 1; }
 
           # Generik: baca daftar simbol dari static_export_check.mk dan hilangkan "static"
-          # pada semua entri level-atas, supaya tidak perlu menambal satu-satu tiap versi BakaSU.
+          # pada semua entri level-atas, supaya tidak perlu menambal satu-satu tiap versi KernelSU.
           python3 - <<'PYEOF2' 2>&1 | tee -a "$SETUP_LOG"
           import re, pathlib
           mk = pathlib.Path("KernelSU/kernel/tools/static_export_check.mk")
@@ -334,112 +380,6 @@ jobs:
             echo "::error::sel_handle_status_ops belum non-static di $F"; exit 1; }
           grep -q -E '^ssize_t[[:space:]]*\(\*[[:space:]]*(const[[:space:]]+)?write_op\[\]' "$F" || {
             echo "::error::definisi write_op belum non-static di $F (lihat setup.log)"; exit 1; }
-
-      - name: Patch KernelSU manual hooks
-        run: |
-          set -euo pipefail
-          cd "$KERNEL_DIR"
-          MK=KernelSU/kernel/tools/manual_hook_check.mk
-          test -f "$MK" || { echo "::warning::$MK tidak ditemukan, pakai daftar hook inti"; }
-          [ -f "$MK" ] && { echo "=== isi $MK ==="; cat "$MK"; echo "=== akhir ==="; }
-
-          cat > /tmp/ksu_hooks.py <<'PYEOF'
-          import re, sys, pathlib
-
-          mkp = pathlib.Path("KernelSU/kernel/tools/manual_hook_check.mk")
-          mk = mkp.read_text() if mkp.exists() else ""
-          CORE = {"ksu_handle_execveat", "ksu_handle_faccessat", "ksu_handle_stat", "ksu_handle_sys_reboot"}
-
-          def wanted(sym):
-              return (sym in mk) if mk else (sym in CORE)
-
-          def wrap(body):
-              return "#ifdef CONFIG_KSU_MANUAL_HOOK\n" + body + "\n#endif\n"
-
-          def add_decl(text, decl):
-              lines = text.split("\n")
-              last = max(i for i, l in enumerate(lines[:200]) if l.startswith("#include"))
-              lines.insert(last + 1, wrap(decl).rstrip("\n"))
-              return "\n".join(lines)
-
-          def insert_before(text, pattern, hook, all_matches=False, start=0):
-              rx = re.compile(pattern, re.M)
-              ms = list(rx.finditer(text, start))
-              if not ms:
-                  return None
-              targets = ms if all_matches else ms[:1]
-              for m in reversed(targets):
-                  text = text[:m.start()] + wrap(hook) + text[m.start():]
-              return text
-
-          def patch(path, sym, decl, pattern, hook, all_matches=False, after=None):
-              if not wanted(sym):
-                  print(f"[skip] {sym}: tidak diminta oleh manual_hook_check.mk")
-                  return True
-              p = pathlib.Path(path)
-              text = p.read_text()
-              if sym in text:
-                  print(f"[ok]   {sym}: sudah ada di {path}")
-                  return True
-              start = 0
-              if after:
-                  i = text.find(after)
-                  if i < 0:
-                      print(f"[FAIL] {sym}: anchor '{after}' tidak ditemukan di {path}")
-                      return False
-                  start = i
-              new = insert_before(text, pattern, hook, all_matches, start)
-              if new is None:
-                  print(f"[FAIL] {sym}: pola sisip tidak ditemukan di {path}")
-                  return False
-              new = add_decl(new, decl)
-              p.write_text(new)
-              print(f"[done] {sym}: dipatch di {path}")
-              return True
-
-          ok = True
-          ok &= patch("fs/exec.c", "ksu_handle_execveat",
-              "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t       void *argv, void *envp, int *flags);",
-              r"^\treturn do_execveat_common\(AT_FDCWD, filename, argv, envp, 0\);",
-              "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);",
-              all_matches=True)
-          ok &= patch("fs/open.c", "ksu_handle_faccessat",
-              "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n\t\t\t\tint *mode, int *flags);",
-              r"^\tif \(mode & ~S_IRWXO\)",
-              "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);")
-          ok &= patch("fs/stat.c", "ksu_handle_stat",
-              "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n\t\t\t   int *flags);",
-              r"^\tif \(\(flags & ~\(AT_SYMLINK_NOFOLLOW",
-              "\tksu_handle_stat(&dfd, &filename, &flags);",
-              after="int vfs_statx(")
-          ok &= patch("kernel/reboot.c", "ksu_handle_sys_reboot",
-              "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n\t\t\t\t void __user **arg);",
-              r"^\t/\* We only trust the superuser with rebooting the system\. \*/",
-              "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);")
-          ok &= patch("fs/stat.c", "ksu_handle_newfstat_ret",
-              "extern void ksu_handle_newfstat_ret(unsigned int *fd,\n\t\t\t\t    struct stat __user **statbuf_ptr);",
-              r"^\treturn error;",
-              "\tksu_handle_newfstat_ret(&fd, &statbuf);",
-              after="SYSCALL_DEFINE2(newfstat,")
-          ok &= patch("fs/stat.c", "ksu_handle_fstat64_ret",
-              "extern void ksu_handle_fstat64_ret(unsigned int *fd,\n\t\t\t\t   struct stat64 __user **statbuf_ptr);",
-              r"^\treturn error;",
-              "\t{\n\t\tunsigned int ksu_fd = fd;\n\t\tksu_handle_fstat64_ret(&ksu_fd, &statbuf);\n\t}",
-              after="SYSCALL_DEFINE2(fstat64,")
-
-          handled = {"ksu_handle_execveat", "ksu_handle_faccessat", "ksu_handle_stat",
-                     "ksu_handle_sys_reboot", "ksu_handle_newfstat_ret", "ksu_handle_fstat64_ret"}
-          extra = sorted(set(re.findall(r"ksu_handle_[a-z0-9_]+", mk)) - handled)
-          if extra:
-              print("[INFO] simbol lain di manual_hook_check.mk (tanpa patch otomatis):", ", ".join(extra))
-          sys.exit(0 if ok else 1)
-
-
-          PYEOF
-
-          python3 /tmp/ksu_hooks.py || {
-            echo "::error::Ada hook yang gagal dipatch otomatis, lihat log di atas (struktur source berbeda)"; exit 1; }
-          git diff --stat -- fs kernel || true
 
       - name: Fix f2fs trace header (CP_XATTR_DIR)
         run: |
@@ -510,6 +450,24 @@ jobs:
 
           make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee "$LOG_FILE"
 
+          # Verifikasi hasil defconfig: pastikan opsi KernelSU/NoMount benar-benar aktif
+          CFG_OUT="$OUT_DIR/.config"
+          need() { grep -q "^$1\$" "$CFG_OUT" || { echo "::error::$1 tidak aktif di .config (kemungkinan dependensi Kconfig tidak terpenuhi)"; exit 1; }; }
+          need CONFIG_NOMOUNT=y
+          need CONFIG_KSU=y
+          if [ "$HOOK_METHOD" = "branch_link" ]; then
+            need CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y
+          else
+            need CONFIG_KSU_TAMPER_SYSCALL_TABLE=y
+          fi
+          if grep -q '^CONFIG_KPROBES=y' "$CFG_OUT"; then
+            echo "::error::CONFIG_KPROBES aktif kembali (dipaksa select oleh opsi lain); KernelSU syscall hook butuh KPROBES mati"; exit 1
+          fi
+          if grep -q '^CONFIG_KSU_MANUAL_HOOK=y' "$CFG_OUT"; then
+            echo "::error::CONFIG_KSU_MANUAL_HOOK aktif; harus mati"; exit 1
+          fi
+
+
           if [ -n "$LOCAL_VERSION" ]; then
             ./scripts/config --file "$OUT_DIR/.config" --set-str LOCALVERSION "$LOCAL_VERSION"
           fi
@@ -576,7 +534,7 @@ jobs:
           p = pathlib.Path("anykernel.sh")
           t = p.read_text()
           props = {
-              "kernel.string": "Yukino yukinoshita 4.19 | BakaSU ${{ env.BAKASU_VERSION }} | NoMount ${{ env.NOMOUNT_VERSION }}",
+              "kernel.string": "Yukino yukinoshita 4.19 | KernelSU AmbadeuZ ${{ env.KSU_REF }} | NoMount ${{ env.NOMOUNT_VERSION }}",
               "do.devicecheck": "1",
               "do.modules": "0",
               "do.systemless": "0",
@@ -660,28 +618,12 @@ jobs:
 
       # ------------------------------------------------------------------
       # 11. STEP SUMMARY
-      #     Tampilkan ringkasan build (waktu, defconfig, LTO) langsung di
+      #     Tampilkan ringkasan build (waktu, defconfig, LTO, KernelSU/NoMount) langsung di
       #     halaman run GitHub Actions
       # ------------------------------------------------------------------
-      - name: Verify BakaSU sync with manager
-        if: always()
-        run: |
-          CODE=$(grep -h "BakaSU version code" "${{ github.workspace }}/build.log" 2>/dev/null | grep -o '[0-9]\+' | head -1 || true)
-          echo "Driver version code: ${CODE:-tidak terbaca} | Manager: $MANAGER_VERSION_CODE"
-          if [ -z "$CODE" ]; then
-            echo "::warning::Version code driver tidak terbaca dari build.log"
-          elif [ "$CODE" -lt "$MANAGER_VERSION_CODE" ]; then
-            echo "::warning::Driver ($CODE) lebih lama dari manager ($MANAGER_VERSION_CODE): akan muncul 'Kernel update required'"
-          elif [ "$CODE" -gt "$MANAGER_VERSION_CODE" ]; then
-            echo "::warning::Driver ($CODE) lebih baru dari manager ($MANAGER_VERSION_CODE): update manager atau pin commit"
-          else
-            echo "Driver dan manager sinkron ($CODE)"
-          fi
-
       - name: Build summary
         if: always()
         run: |
-          DRV=$(grep -h -E "(BakaSU|ReSukiSU) version (code|name)" "${{ github.workspace }}/build.log" 2>/dev/null | sed 's/^-- //' | tr '\n' ' ' || true)
           {
             echo "## Ringkasan Build Kernel"
             echo ""
@@ -690,9 +632,9 @@ jobs:
             echo "| Defconfig | \`${{ steps.build.outputs.defconfig }}\` |"
             echo "| Mode LTO | \`${{ steps.build.outputs.lto_mode }}\` |"
             echo "| Local version | \`${{ steps.build.outputs.local_version }}\` |"
-            echo "| Ref BakaSU | \`$BAKASU_VERSION\` |"
-            echo "| Driver KernelSU | \`${DRV:-tidak terbaca}\` |"
+            echo "| KernelSU (AmbadeuZ) | \`$KSU_REF @ ${{ steps.setup.outputs.ksu_commit }}\` |"
+            echo "| Metode hook | \`$HOOK_METHOD\` |"
+            echo "| NoMount | \`$NOMOUNT_VERSION\` |"
             echo "| Waktu kompilasi | **${{ steps.build.outputs.duration_min }} menit ${{ steps.build.outputs.duration_sec }} detik** |"
             echo "| Status | ${{ job.status }} |"
           } >> "$GITHUB_STEP_SUMMARY"
-
