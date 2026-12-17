@@ -54,6 +54,11 @@ on:
         required: false
         default: false
         type: boolean
+      enable_cpq:
+        description: 'Tambahkan CPQ I/O scheduler (otomatis dinonaktifkan jika gagal dikompilasi di 4.19)'
+        required: false
+        default: true
+        type: boolean
 
 env:
   KERNEL_DIR: ${{ github.workspace }}/kernel
@@ -70,6 +75,9 @@ env:
   KSU_REF: ${{ github.event.inputs.ksu_ref || 'main' }}
   KSU_COMMIT: ${{ github.event.inputs.ksu_commit || 'none' }}
   HOOK_METHOD: ${{ github.event.inputs.hook_method || 'tamper_syscall_table' }}
+  # CPQ (Custom Priority Queue) blk-mq I/O scheduler - reverse-engineered dari scheduler Xiaomi
+  CPQ_REPO: https://github.com/Rasenkai/CPQ_IOSched
+  CPQ_ENABLED: ${{ github.event.inputs.enable_cpq || 'true' }}
   NOMOUNT_VERSION: v2.3.1
   # Hapus tanda # di baris bawah ini jika ingin set tanggal build manual/custom.
   # Jika tetap dikomentari (default), kernel pakai timestamp build asli dari runner.
@@ -381,6 +389,166 @@ jobs:
           grep -q -E '^ssize_t[[:space:]]*\(\*[[:space:]]*(const[[:space:]]+)?write_op\[\]' "$F" || {
             echo "::error::definisi write_op belum non-static di $F (lihat setup.log)"; exit 1; }
 
+      - name: Fix kallsyms_on_each_symbol (KernelSU)
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          SETUP_LOG="${{ github.workspace }}/setup.log"
+          {
+            echo "=== kallsyms_on_each_symbol SEBELUM patch ==="
+            grep -rn "kallsyms_on_each_symbol" kernel include KernelSU 2>/dev/null | head -n 20 || true
+          } 2>&1 | tee -a "$SETUP_LOG"
+
+          # Error build sebelumnya: "ld.lld: error: undefined symbol: kallsyms_on_each_symbol"
+          # (dipakai KernelSU di ksu.c). Di kernel 4.19 fungsi ini tidak ikut dikompilasi
+          # (dibungkus #ifdef) sehingga perlu disediakan sendiri.
+          cat > /tmp/fix_kallsyms.py <<'PYEOF'
+          import re, sys, pathlib
+
+          root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+          p = root / "kernel/kallsyms.c"
+          if not p.exists():
+              sys.exit("kernel/kallsyms.c tidak ditemukan")
+          src = p.read_text()
+          lines = src.split("\n")
+
+          defrx = re.compile(r"^int\s+kallsyms_on_each_symbol\s*\(")
+          idx = next((i for i, l in enumerate(lines) if defrx.match(l)), None)
+
+          SHIM = """
+          /* CI: kallsyms_on_each_symbol untuk KernelSU (hanya simbol core kernel) */
+          int kallsyms_on_each_symbol(int (*fn)(void *, const char *, struct module *,
+          				      unsigned long),
+          			    void *data)
+          {
+          	char namebuf[KSYM_NAME_LEN];
+          	unsigned long i;
+          	unsigned int off;
+          	int ret;
+
+          	for (i = 0, off = 0; i < kallsyms_num_syms; i++) {
+          		off = kallsyms_expand_symbol(off, namebuf, ARRAY_SIZE(namebuf));
+          		ret = fn(data, namebuf, NULL, kallsyms_sym_address(i));
+          		if (ret != 0)
+          			return ret;
+          	}
+          	return 0;
+          }
+          """
+
+          def enclosing(upto):
+              st = []  # [line_no, text, in_else]
+              for i in range(upto):
+                  s = lines[i].strip()
+                  if re.match(r"#\s*if(n?def)?\b", s):
+                      st.append([i, s, False])
+                  elif re.match(r"#\s*el(se|if)\b", s):
+                      if st:
+                          st[-1][2] = True
+                  elif re.match(r"#\s*endif\b", s):
+                      if st:
+                          st.pop()
+              return st
+
+          def negate(cond):
+              m = re.match(r"#\s*ifdef\s+(\S+)\s*$", cond)
+              if m: return "#ifndef " + m.group(1)
+              m = re.match(r"#\s*ifndef\s+(\S+)\s*$", cond)
+              if m: return "#ifdef " + m.group(1)
+              m = re.match(r"#\s*if\s+(.+)$", cond)
+              if m: return "#if !(" + m.group(1).strip() + ")"
+              return None
+
+          # pastikan helper static yang dipakai shim ada dengan signature 4.19
+          need = [r"kallsyms_expand_symbol\(unsigned int off,\s*char \*result,\s*size_t maxlen\)",
+                  r"kallsyms_sym_address\(int idx\)"]
+          for n in need:
+              if not re.search(n, src):
+                  print("[FAIL] helper tidak cocok dengan signature 4.19:", n)
+                  for l in lines:
+                      if "kallsyms_expand_symbol" in l or "kallsyms_sym_address" in l:
+                          print("   ", l)
+                  sys.exit(1)
+
+          if idx is None:
+              # cek apakah didefinisikan di file lain
+              others = []
+              for sub in ("kernel", "lib", "init"):
+                  for f in (root / sub).rglob("*.c"):
+                      if f != p and re.search(r"^int\s+kallsyms_on_each_symbol\s*\(", f.read_text(errors="ignore"), re.M):
+                          others.append(str(f))
+              if others:
+                  print("[INFO] kallsyms_on_each_symbol didefinisikan di:", others, "- tidak ditambah shim")
+                  sys.exit(0)
+              p.write_text(src.rstrip("\n") + "\n" + SHIM)
+              print("[done] definisi tidak ada -> shim ditambahkan di akhir kernel/kallsyms.c")
+              sys.exit(0)
+
+          st = enclosing(idx)
+          print(f"[info] definisi di baris {idx+1}; kondisi pembungkus: {[s[1] for s in st] or 'tidak ada'}")
+          if not st:
+              print("[WARN] definisi tidak dibungkus #if. Link error kemungkinan bukan karena guard; shim tidak ditambah.")
+              sys.exit(0)
+          if len(st) != 1 or st[0][2]:
+              print("[FAIL] struktur #if terlalu rumit untuk ditambal otomatis:", [s[1] for s in st])
+              sys.exit(1)
+          neg = negate(st[0][1])
+          if neg is None:
+              print("[FAIL] tidak bisa membalik kondisi:", st[0][1]); sys.exit(1)
+          p.write_text(src.rstrip("\n") + "\n\n" + neg + SHIM + "#endif /* " + st[0][1] + " */\n")
+          print(f"[done] shim ditambahkan dengan kondisi kebalikan: {neg}")
+          PYEOF
+          python3 /tmp/fix_kallsyms.py . 2>&1 | tee -a "$SETUP_LOG"
+          grep -n "kallsyms_on_each_symbol" kernel/kallsyms.c | tee -a "$SETUP_LOG" || true
+
+      - name: Integrate CPQ I/O scheduler
+        if: ${{ (github.event.inputs.enable_cpq || 'true') == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          SETUP_LOG="${{ github.workspace }}/setup.log"
+
+          git clone --depth=1 "$CPQ_REPO" /tmp/cpq
+          SRC="$(find /tmp/cpq/block -maxdepth 1 -name '*cpq*.c' | head -n 1)"
+          [ -n "$SRC" ] || { echo "::error::Source CPQ tidak ditemukan di $CPQ_REPO (folder block/)"; ls -R /tmp/cpq | head -n 40; exit 1; }
+          cp "$SRC" block/cpq-iosched.c
+          echo "CPQ source: $SRC ($(wc -l < block/cpq-iosched.c) baris)" | tee -a "$SETUP_LOG"
+
+          # Kconfig + Makefile (built-in, tanpa modul)
+          python3 - <<'PYEOF'
+          import pathlib
+          k = pathlib.Path("block/Kconfig.iosched")
+          t = k.read_text()
+          if "MQ_IOSCHED_CPQ" not in t:
+              blk = ("config MQ_IOSCHED_CPQ\n"
+                     "\ttristate \"CPQ I/O scheduler\"\n"
+                     "\tdefault y\n"
+                     "\thelp\n"
+                     "\t  CPQ (Custom Priority Queue) blk-mq I/O scheduler with priority-aware\n"
+                     "\t  dispatch and thread-group fairness.\n\n")
+              i = t.rfind("endmenu")
+              if i < 0:
+                  raise SystemExit("endmenu tidak ditemukan di block/Kconfig.iosched")
+              k.write_text(t[:i] + blk + t[i:])
+              print("[done] Kconfig MQ_IOSCHED_CPQ ditambahkan")
+          else:
+              print("[ok] Kconfig MQ_IOSCHED_CPQ sudah ada")
+          PYEOF
+          grep -q "cpq-iosched" block/Makefile || echo 'obj-$(CONFIG_MQ_IOSCHED_CPQ)	+= cpq-iosched.o' >> block/Makefile
+
+          DEFCONFIG="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
+          CFG="$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
+          sed -i -E '/^(# )?CONFIG_MQ_IOSCHED_CPQ( |=|$)/d' "$CFG"
+          echo "CONFIG_MQ_IOSCHED_CPQ=y" >> "$CFG"
+
+          # Catat API elevator kernel 4.19 ke setup.log (bahan backport jika CPQ gagal dikompilasi)
+          {
+            echo "=== struct elevator_mq_ops (kernel ini) ==="
+            sed -n '/struct elevator_mq_ops {/,/^};/p' include/linux/elevator.h || true
+            echo "=== blk-mq-sched.h ==="
+            grep -n -E "blk_mq_sched_|elv_" block/blk-mq-sched.h || true
+          } >> "$SETUP_LOG" 2>&1
+
       - name: Fix f2fs trace header (CP_XATTR_DIR)
         run: |
           set -euo pipefail
@@ -474,6 +642,25 @@ jobs:
 
           make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
           BUILD_EXIT=${PIPESTATUS[0]}
+
+          # CPQ: scheduler ini ditulis untuk blk-mq 5.15+, API-nya berbeda dari 4.19.
+          # Jika CPQ yang gagal dikompilasi, nonaktifkan lalu ulangi build (incremental)
+          # supaya kernel tetap jadi; error disimpan ke setup.log untuk backport.
+          CPQ_STATUS="nonaktif"
+          [ "$CPQ_ENABLED" = "true" ] && CPQ_STATUS="aktif"
+          if [ "$BUILD_EXIT" -ne 0 ] && [ "$CPQ_ENABLED" = "true" ] && \
+             grep -q -E 'cpq-iosched\.c:[0-9]+(:[0-9]+)?: (fatal )?error|referenced by cpq-iosched|cpq-iosched\.o.*Error' "$LOG_FILE"; then
+            echo "::warning::CPQ gagal dikompilasi di kernel 4.19 - dinonaktifkan, build diulang tanpa CPQ (lihat setup.log)"
+            {
+              echo "=== ERROR KOMPILASI CPQ ==="
+              grep -n -E 'cpq-iosched' "$LOG_FILE" | grep -v -E '^[0-9]+:  (CC|LD|AR)' | head -n 80
+            } >> "${{ github.workspace }}/setup.log"
+            ./scripts/config --file "$OUT_DIR/.config" -d MQ_IOSCHED_CPQ
+            CPQ_STATUS="gagal dikompilasi (dinonaktifkan)"
+            make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
+            BUILD_EXIT=${PIPESTATUS[0]}
+          fi
+          echo "cpq_status=${CPQ_STATUS}" >> "$GITHUB_OUTPUT"
 
           ccache -s | tee -a "$LOG_FILE"
 
@@ -635,6 +822,7 @@ jobs:
             echo "| KernelSU (AmbadeuZ) | \`$KSU_REF @ ${{ steps.setup.outputs.ksu_commit }}\` |"
             echo "| Metode hook | \`$HOOK_METHOD\` |"
             echo "| NoMount | \`$NOMOUNT_VERSION\` |"
+            echo "| CPQ I/O scheduler | \`${{ steps.build.outputs.cpq_status }}\` |"
             echo "| Waktu kompilasi | **${{ steps.build.outputs.duration_min }} menit ${{ steps.build.outputs.duration_sec }} detik** |"
             echo "| Status | ${{ job.status }} |"
           } >> "$GITHUB_STEP_SUMMARY"
